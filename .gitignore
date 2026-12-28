@@ -1,0 +1,12 @@
+.gradle/
+build/
+run/
+out/
+releases/
+26x/.gradle/
+26x/build/
+26x/run/
+26x/out/
+26x/releases/
+.idea/
+*.iml

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "bedwar-princehao",
+  "version": "${version}",
+  "name": "起床战争王子豪",
+  "description": "按键或死亡后发送配置文件中的随机聊天文本。",
+  "environment": "client",
+  "entrypoints": { "client": [ "cn.bedwar.princehao.BedwarPrincehaoClient" ] },
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~${minecraft_version}-",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
