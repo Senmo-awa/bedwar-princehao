@@ -3,7 +3,7 @@
   "id": "bedwar-princehao",
   "version": "${version}",
   "name": "起床战争王子豪",
-  "description": "按键或死亡后发送配置文件中的随机聊天文本。",
+  "description": "为起床战争王子准备的Fabric客户端模组。一键发送豪情在天语录，失误自动找借口。",
   "environment": "client",
   "entrypoints": { "client": [ "cn.bedwar.princehao.BedwarPrincehaoClient" ] },
   "languageAdapters": {},
