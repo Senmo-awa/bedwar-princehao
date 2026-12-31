@@ -6,6 +6,7 @@
   "description": "为起床战争王子准备的Fabric客户端模组。一键发送豪情在天语录，失误自动找借口。",
   "environment": "client",
   "entrypoints": { "client": [ "cn.bedwar.princehao.BedwarPrincehaoClient" ] },
+  "mixins": [ "bedwar-princehao.mixins.json" ],
   "languageAdapters": {},
   "custom": { "bedwar-princehao:keyTranslation": "key.bedwar-princehao.send_message" },
   "depends": {
