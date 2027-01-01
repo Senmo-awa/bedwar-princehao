@@ -1,8 +1,8 @@
 # 起床战争王子豪
 
-Fabric 客户端模组：按自定义按键或玩家死亡时，从文本集里随机发送一条聊天消息。支持在游戏内用 `/wangzihao` 指令热修改配置。
+Fabric 客户端模组：按自定义按键或玩家死亡时，从文本文件里随机发送一条聊天消息。支持在游戏内用 `/wangzihao` 指令热修改开关与前缀。
 
-v1.2 新增：自身不死图腾、击杀敌人、攻击触发敌方不死图腾三种触发方式，以及带注释的 JSON 配置与更多变量。
+v1.2.1 新增：自身不死图腾、击杀敌人、攻击触发敌方不死图腾三种触发方式；支持为每种触发方式在配置里选择独立的 `.txt` 或 `.json` 文本集文件，以及更多变量。
 
 ## 安装
 
@@ -16,20 +16,38 @@ v1.2 新增：自身不死图腾、击杀敌人、攻击触发敌方不死图腾
 
 - **按键**：默认未绑定。进入 **选项 → 控制 → 按键绑定**，找到分类 **起床战争王子豪**，为 **一键开豪** 设置按键。
 - **死亡**：自己死亡时自动发送（默认开启）。
-- **自身不死图腾**：自己触发不死图腾后发送死亡文本集（默认关闭）。
-- **击杀敌人**：击杀最近 15 秒内攻击过的敌人后发送按键文本集（默认关闭）。
-- **敌方不死图腾**：自己攻击导致敌人触发不死图腾后发送按键文本集（默认关闭）。
+- **自身不死图腾**：自己触发不死图腾后发送（默认关闭）。
+- **击杀敌人**：击杀最近 15 秒内攻击过的敌人后发送（默认关闭）。
+- **敌方不死图腾**：自己攻击导致敌人触发不死图腾后发送（默认关闭）。
 
-## 配置
+## 配置与文本集文件
 
-首次启动会生成 `config/bedwar-princehao/config.json`。它是带注释的 JSON（JSONC）：支持 `//`、`/* */` 注释，也兼容标准 JSON；数组最后一个元素后不要加逗号。
+首次启动会生成 `config/bedwar-princehao/config.json`（带注释的 JSONC，支持 `//`、`/* */` 注释，也兼容标准 JSON；数组最后一项后不要加逗号）。配置里的 `textFiles` 决定每种触发方式使用哪个文件：
 
-- `textSets`：文本集。每个文本集是字符串数组，至少一条非空文本；触发时随机选一条。每条解析后不超过 256 字符，超长会跳过。
-- `textSetMapping`：每种触发方式使用的文本集名称（必须是 `textSets` 里的键）。可以新增任意文本集并让一种或多种触发方式指向它。
-- 以 `/` 开头的文本会作为命令发送，不添加前缀；其余作为普通聊天消息，遵循 `keyTextPrefix`（按键/击杀类）或 `deathTextPrefix`（死亡/自身图腾类）。
-- `autoSendDeathText`、`autoTotemDeathText`、`autoKillKeyText`、`autoEnemyTotemKeyText` 分别是四种自动触发开关。
+```jsonc
+"textFiles": {
+  "key": "按键触发文本.txt",
+  "death": "死亡文本.txt",
+  "selfTotem": "死亡文本.txt",
+  "kill": "按键触发文本.txt",
+  "enemyTotem": "按键触发文本.txt"
+}
+```
 
-常用变量（`{}` 和 `%...%` 两种写法都由本模组本地替换）：
+把某个值改成另一个文件名即可切换文本集，例如 `"kill": "sets/kill.json"`。路径相对于 `config/bedwar-princehao/`；同一个文件可被多种触发共用；空字符串 `""` 表示该触发方式不发送。
+
+文本集文件独立存放，支持两种格式，内容为 UTF-8：
+
+- **TXT**：每行一条消息；空行和 `#` 开头的行忽略。
+- **JSON**：可以是字符串数组 `["文本1", "文本2"]`，或带 `messages` 数组的对象 `{"messages": ["文本1", "文本2"]}`；支持 JSONC 注释。至少需要一条非空字符串。
+
+所有触发方式触发时，都会从所选文件中随机选一条。每条解析后不超过 256 字符，超长会跳过。以 `/` 开头的文本作为命令发送且不加前缀；其余作为普通聊天消息，遵循 `keyTextPrefix`（按键/击杀类）或 `deathTextPrefix`（死亡/自身图腾类）。
+
+`config.json` 内还写有触发开关、前缀项以及完整的变量说明。
+
+### 可用变量
+
+`{}` 和 `%...%` 两种写法都由本模组本地替换：
 
 | 变量 | 含义 |
 | --- | --- |
@@ -45,9 +63,12 @@ v1.2 新增：自身不死图腾、击杀敌人、攻击触发敌方不死图腾
 | `{触发方式}` | `key` / `death` / `selfTotem` / `kill` / `enemyTotem` |
 | `%player:displayname%` | 自己带格式的显示名文本 |
 
-`config.json` 内有完整注释说明和默认文本集。兼容的是常用 Placeholder API 占位符的本地替换，不包含其他服务端插件的自定义变量。
+兼容的是常用 Placeholder API 占位符的本地替换，不包含其他服务端插件的自定义变量。
 
-从 v1.1 升级时，如果 `config.json` 不存在，会自动导入旧版 `config.properties` 的设置与两份文本文件；旧文件之后不再使用。
+### 从旧版升级
+
+- v1.1：自动导入 `config.properties` 中的设置，并继续使用原有的两份 TXT 文件。
+- v1.2.0：`config.json` 中内联的 `textSets` 会自动导出为独立的 `textset-*.json` 文件并改写 `textFiles`；旧配置备份为 `config.v1.2.0.bak.json`。
 
 ## 游戏内指令
 
@@ -55,15 +76,15 @@ v1.2 新增：自身不死图腾、击杀敌人、攻击触发敌方不死图腾
 
 | 指令 | 作用 |
 | --- | --- |
-| `/wangzihao` 或 `/wangzihao status` | 查看当前配置 |
-| `/wangzihao reload` | 重新加载 `config.json` |
+| `/wangzihao` 或 `/wangzihao status` | 查看当前配置和文本文件选择 |
+| `/wangzihao reload` | 重新加载 `config.json` 和所选文本文件 |
 | `/wangzihao prefix <前缀>` | 修改并保存自定义前缀 |
 | `/wangzihao keyprefix <true\|false>` | 开关按键文本前缀 |
 | `/wangzihao deathprefix <true\|false>` | 开关死亡文本前缀 |
 | `/wangzihao autodeath <true\|false>` | 开关死亡自动发送 |
-| `/wangzihao autototem <true\|false>` | 开关自身不死图腾死亡文本 |
-| `/wangzihao autokill <true\|false>` | 开关击杀敌人按键文本 |
-| `/wangzihao autoenemytotem <true\|false>` | 开关敌方不死图腾按键文本 |
+| `/wangzihao autototem <true\|false>` | 开关自身不死图腾触发 |
+| `/wangzihao autokill <true\|false>` | 开关击杀敌人触发 |
+| `/wangzihao autoenemytotem <true\|false>` | 开关敌方不死图腾触发 |
 
 ## 许可
 

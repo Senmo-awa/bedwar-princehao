@@ -28,6 +28,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,9 +43,9 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
     private static final String MOD_ID = "bedwar-princehao";
     private static final Path CONFIG_DIR = Path.of("config", MOD_ID);
     private static final Path CONFIG_FILE = CONFIG_DIR.resolve("config.json");
+    private static final Path KEY_TEXT_FILE = CONFIG_DIR.resolve("按键触发文本.txt");
+    private static final Path DEATH_TEXT_FILE = CONFIG_DIR.resolve("死亡文本.txt");
     private static final Path LEGACY_CONFIG_FILE = CONFIG_DIR.resolve("config.properties");
-    private static final Path LEGACY_KEY_FILE = CONFIG_DIR.resolve("按键触发文本.txt");
-    private static final Path LEGACY_DEATH_FILE = CONFIG_DIR.resolve("死亡文本.txt");
     private static final KeyMapping.Category CATEGORY = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
     private static final String DEFAULT_PREFIX = "!";
     private static final long ATTACK_TRIGGER_WINDOW_MS = 15_000L;
@@ -52,7 +53,8 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final Map<UUID, Long> recentlyAttacked = new ConcurrentHashMap<>();
-    private static volatile ModConfig config = ModConfig.defaults();
+    private static final Map<Trigger, List<String>> triggerMessages = new EnumMap<>(Trigger.class);
+    private static volatile ModConfig config = new ModConfig();
     private KeyMapping sendKey;
     private boolean wasDead;
 
@@ -177,7 +179,7 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
                 + " | autoTotemDeathText=" + current.autoTotemDeathText
                 + " | autoKillKeyText=" + current.autoKillKeyText
                 + " | autoEnemyTotemKeyText=" + current.autoEnemyTotemKeyText));
-        source.sendFeedback(Component.literal("textSetMapping=" + current.textSetMapping));
+        source.sendFeedback(Component.literal("textFiles=" + current.textFiles));
     }
 
     private static void updateConfig(Consumer<ModConfig> changer) {
@@ -187,12 +189,15 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         saveConfig(copy);
     }
 
-    /** Reloads config.json. Returns an error message on failure and keeps the previously loaded config. */
+    /** Reloads config.json and every selected txt/json text file. Keeps the old state on failure. */
     private static String reloadAll() {
         try {
             String json = Files.readString(CONFIG_FILE, StandardCharsets.UTF_8);
             ModConfig loaded = parseConfig(json);
+            Map<Trigger, List<String>> loadedMessages = loadTriggerMessages(loaded);
             config = loaded;
+            triggerMessages.clear();
+            triggerMessages.putAll(loadedMessages);
             return null;
         } catch (Exception e) {
             String message = "起床战争王子豪配置加载失败: " + e.getMessage();
@@ -201,11 +206,71 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         }
     }
 
+    private static Map<Trigger, List<String>> loadTriggerMessages(ModConfig cfg) throws IOException {
+        Map<Trigger, List<String>> loaded = new EnumMap<>(Trigger.class);
+        Map<Path, List<String>> cache = new LinkedHashMap<>();
+        for (Trigger trigger : Trigger.values()) {
+            String configured = cfg.textFiles.getOrDefault(trigger.key, trigger.defaultTextFile);
+            if (configured == null || configured.isBlank()) {
+                loaded.put(trigger, List.of());
+                continue;
+            }
+            Path file = resolveTextFile(configured);
+            List<String> messages = cache.get(file);
+            if (messages == null) {
+                messages = readTextSet(file);
+                cache.put(file, messages);
+            }
+            loaded.put(trigger, messages);
+        }
+        return loaded;
+    }
+
+    private static Path resolveTextFile(String configured) {
+        Path path = Path.of(configured);
+        if (!path.isAbsolute()) path = CONFIG_DIR.resolve(path);
+        return path.normalize();
+    }
+
+    private static List<String> readTextSet(Path file) throws IOException {
+        if (!Files.isRegularFile(file)) throw new IOException("找不到文本文件: " + file);
+        String text = Files.readString(file, StandardCharsets.UTF_8);
+        List<String> messages;
+        if (file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".json")) {
+            JsonElement root;
+            try {
+                root = JsonParser.parseString(stripJsonc(text));
+            } catch (JsonParseException e) {
+                throw new IllegalArgumentException("JSON 文本文件语法错误 (" + file.getFileName() + "): " + e.getMessage());
+            }
+            JsonArray array;
+            if (root.isJsonArray()) {
+                array = root.getAsJsonArray();
+            } else if (root.isJsonObject() && root.getAsJsonObject().has("messages")
+                    && root.getAsJsonObject().get("messages").isJsonArray()) {
+                array = root.getAsJsonObject().getAsJsonArray("messages");
+            } else {
+                throw new IllegalArgumentException("JSON 文本文件 (" + file.getFileName() + ") 必须是字符串数组，或包含 messages 字符串数组的对象");
+            }
+            List<String> lines = new ArrayList<>();
+            for (JsonElement element : array) {
+                if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("JSON 文本文件 (" + file.getFileName() + ") 只能包含字符串");
+                }
+                String line = element.getAsString().strip();
+                if (!line.isEmpty()) lines.add(line);
+            }
+            messages = lines;
+        } else {
+            messages = splitLines(text);
+        }
+        if (messages.isEmpty()) throw new IllegalArgumentException("文本文件 " + file.getFileName() + " 至少需要一条非空文本");
+        return messages;
+    }
+
     private static void sendTriggered(Minecraft client, Trigger trigger, String victimName) {
         if (client.player == null || client.getConnection() == null) return;
-        ModConfig current = config;
-        String setName = current.textSetMapping.get(trigger.key);
-        List<String> messages = setName == null ? null : current.textSets.get(setName);
+        List<String> messages = triggerMessages.get(trigger);
         if (messages == null || messages.isEmpty()) return;
         String raw = messages.get(ThreadLocalRandom.current().nextInt(messages.size()));
         String message = applyPlaceholders(client, raw, trigger, victimName);
@@ -218,6 +283,7 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
             client.getConnection().sendCommand(message.substring(1));
             return;
         }
+        ModConfig current = config;
         boolean usePrefix = trigger.usesDeathPrefix ? current.deathTextPrefix : current.keyTextPrefix;
         String finalMessage = (usePrefix ? current.prefix : "") + message;
         if (finalMessage.length() > MAX_CHAT_LENGTH) {
@@ -278,17 +344,32 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         try {
             Files.createDirectories(CONFIG_DIR);
             if (Files.notExists(CONFIG_FILE)) {
-                ModConfig defaults = ModConfig.defaults();
-                migrateLegacy(defaults);
+                ModConfig defaults = new ModConfig();
+                migrateLegacySettings(defaults);
                 saveConfig(defaults);
             }
+            ensureDefaultTextFiles();
+            upgradeInlineConfigIfNeeded();
         } catch (Exception e) {
             System.err.println("[起床战争王子豪] 无法创建配置: " + e.getMessage());
         }
     }
 
-    /** Imports v1.1 settings and text files once when config.json does not exist yet. */
-    private static void migrateLegacy(ModConfig cfg) {
+    private static void ensureDefaultTextFiles() throws IOException {
+        copyResourceIfMissing("defaults/按键触发文本.txt", KEY_TEXT_FILE);
+        copyResourceIfMissing("defaults/死亡文本.txt", DEATH_TEXT_FILE);
+    }
+
+    private static void copyResourceIfMissing(String resource, Path destination) throws IOException {
+        if (Files.exists(destination)) return;
+        try (InputStream input = BedwarPrincehaoClient.class.getClassLoader().getResourceAsStream(resource)) {
+            if (input == null) throw new IOException("缺失内置默认文本 " + resource);
+            Files.copy(input, destination);
+        }
+    }
+
+    /** Imports v1.1 settings when config.json does not exist yet; old txt files keep their names. */
+    private static void migrateLegacySettings(ModConfig cfg) {
         try {
             if (Files.exists(LEGACY_CONFIG_FILE)) {
                 Properties properties = new Properties();
@@ -300,49 +381,84 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
                 cfg.keyTextPrefix = Boolean.parseBoolean(properties.getProperty("keyTextPrefix", String.valueOf(cfg.keyTextPrefix)));
                 cfg.autoSendDeathText = Boolean.parseBoolean(properties.getProperty("autoSendDeathText", String.valueOf(cfg.autoSendDeathText)));
             }
-            String keyText = readLegacyText(LEGACY_KEY_FILE);
-            if (keyText != null) {
-                List<String> lines = splitLines(keyText);
-                if (!lines.isEmpty()) cfg.textSets.put("key", lines);
-            }
-            String deathText = readLegacyText(LEGACY_DEATH_FILE);
-            if (deathText != null) {
-                List<String> lines = splitLines(deathText);
-                if (!lines.isEmpty()) cfg.textSets.put("death", lines);
-            }
         } catch (Exception e) {
-            System.err.println("[起床战争王子豪] 导入 v1.1 旧配置失败，将使用默认配置: " + e.getMessage());
+            System.err.println("[起床战争王子豪] 导入 v1.1 旧设置失败，将使用默认设置: " + e.getMessage());
         }
     }
 
-    private static String readLegacyText(Path file) {
+    /**
+     * Converts the v1.2.0 config that kept textSets inline into separate JSON files.
+     * The old config is backed up next to config.json before the new schema is written.
+     */
+    private static void upgradeInlineConfigIfNeeded() {
         try {
-            return Files.exists(file) ? Files.readString(file, StandardCharsets.UTF_8) : null;
-        } catch (IOException e) {
-            return null;
+            String raw = Files.readString(CONFIG_FILE, StandardCharsets.UTF_8);
+            JsonElement rootElement = JsonParser.parseString(stripJsonc(raw));
+            if (!rootElement.isJsonObject()) return;
+            JsonObject root = rootElement.getAsJsonObject();
+            if (root.has("textFiles") || !root.has("textSets")) return;
+
+            ModConfig migrated = readCommonSettings(root);
+            Map<String, String> oldMapping = new LinkedHashMap<>();
+            for (Trigger trigger : Trigger.values()) oldMapping.put(trigger.key, trigger.legacyDefaultTextSet);
+            if (root.has("textSetMapping")) {
+                JsonElement mappingElement = root.get("textSetMapping");
+                if (!mappingElement.isJsonObject()) throw new IOException("旧 config.json 的 textSetMapping 不是对象");
+                for (Map.Entry<String, JsonElement> entry : mappingElement.getAsJsonObject().entrySet()) {
+                    if (isKnownTrigger(entry.getKey()) && entry.getValue().isJsonPrimitive()
+                            && entry.getValue().getAsJsonPrimitive().isString()) {
+                        oldMapping.put(entry.getKey(), entry.getValue().getAsString());
+                    }
+                }
+            }
+
+            Map<String, String> setFiles = new LinkedHashMap<>();
+            int index = 0;
+            for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("textSets").entrySet()) {
+                if (!entry.getValue().isJsonArray()) throw new IOException("旧 config.json 的文本集 " + entry.getKey() + " 不是数组");
+                List<String> lines = new ArrayList<>();
+                for (JsonElement element : entry.getValue().getAsJsonArray()) {
+                    if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
+                        String line = element.getAsString().strip();
+                        if (!line.isEmpty()) lines.add(line);
+                    }
+                }
+                if (lines.isEmpty()) continue;
+                String base = sanitizeFileName(entry.getKey());
+                if (base.isEmpty()) base = "set-" + (++index);
+                String fileName = "textset-" + base + ".json";
+                int suffix = 1;
+                while (setFiles.containsValue(fileName) || Files.exists(CONFIG_DIR.resolve(fileName))) {
+                    fileName = "textset-" + base + "-" + (++suffix) + ".json";
+                }
+                Files.writeString(CONFIG_DIR.resolve(fileName), buildTextSetJson(lines), StandardCharsets.UTF_8);
+                setFiles.put(entry.getKey(), fileName);
+            }
+            for (Trigger trigger : Trigger.values()) {
+                migrated.textFiles.put(trigger.key, setFiles.getOrDefault(oldMapping.get(trigger.key), ""));
+            }
+            Files.writeString(CONFIG_DIR.resolve("config.v1.2.0.bak.json"), raw, StandardCharsets.UTF_8);
+            saveConfig(migrated);
+            System.out.println("[起床战争王子豪] 已将 v1.2.0 的内联文本集迁移为独立 JSON 文件。");
+        } catch (Exception e) {
+            System.err.println("[起床战争王子豪] 迁移 v1.2.0 内联文本集失败: " + e.getMessage());
         }
+    }
+
+    private static String sanitizeFileName(String name) {
+        return name.replaceAll("[^A-Za-z0-9_-]", "-").replaceAll("-+", "-").replaceAll("^-|-$", "");
+    }
+
+    private static String buildTextSetJson(List<String> lines) {
+        StringBuilder sb = new StringBuilder("[\n");
+        for (int i = 0; i < lines.size(); i++) {
+            sb.append("  ").append(quoteJson(lines.get(i))).append(i + 1 < lines.size() ? ",\n" : "\n");
+        }
+        return sb.append("]\n").toString();
     }
 
     private static List<String> splitLines(String text) {
         return text.lines().map(String::strip).filter(line -> !line.isEmpty() && !line.startsWith("#")).toList();
-    }
-
-    private static ModConfig defaultsFromResources() {
-        ModConfig cfg = new ModConfig();
-        cfg.textSets.put("key", readBundledLines("defaults/按键触发文本.txt"));
-        cfg.textSets.put("death", readBundledLines("defaults/死亡文本.txt"));
-        for (Trigger trigger : Trigger.values()) cfg.textSetMapping.put(trigger.key, trigger.defaultTextSet);
-        return cfg;
-    }
-
-    private static List<String> readBundledLines(String resource) {
-        try (InputStream input = BedwarPrincehaoClient.class.getClassLoader().getResourceAsStream(resource)) {
-            if (input == null) throw new IOException("缺失内置默认文本 " + resource);
-            return splitLines(new String(input.readAllBytes(), StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            System.err.println("[起床战争王子豪] 无法读取默认文本: " + e.getMessage());
-            return List.of();
-        }
     }
 
     private static ModConfig parseConfig(String raw) {
@@ -354,6 +470,27 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         }
         if (!rootElement.isJsonObject()) throw new IllegalArgumentException("配置根节点必须是 JSON 对象");
         JsonObject root = rootElement.getAsJsonObject();
+        if (root.has("textSets") && !root.has("textFiles")) {
+            throw new IllegalArgumentException("检测到旧版内联 textSets 配置；请重启游戏或检查 config.v1.2.0.bak.json");
+        }
+        ModConfig cfg = readCommonSettings(root);
+        if (root.has("textFiles")) {
+            JsonElement filesElement = root.get("textFiles");
+            if (!filesElement.isJsonObject()) throw new IllegalArgumentException("\"textFiles\" 必须是对象");
+            for (Map.Entry<String, JsonElement> entry : filesElement.getAsJsonObject().entrySet()) {
+                if (!isKnownTrigger(entry.getKey())) {
+                    throw new IllegalArgumentException("未知触发方式 \"" + entry.getKey() + "\"（可用: key, death, selfTotem, kill, enemyTotem）");
+                }
+                if (!entry.getValue().isJsonPrimitive() || !entry.getValue().getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("textFiles 的 \"" + entry.getKey() + "\" 值必须是文件路径字符串");
+                }
+                cfg.textFiles.put(entry.getKey(), entry.getValue().getAsString());
+            }
+        }
+        return cfg;
+    }
+
+    private static ModConfig readCommonSettings(JsonObject root) {
         ModConfig cfg = new ModConfig();
         cfg.prefix = getString(root, "prefix", cfg.prefix);
         cfg.keyTextPrefix = getBoolean(root, "keyTextPrefix", cfg.keyTextPrefix);
@@ -362,50 +499,6 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         cfg.autoTotemDeathText = getBoolean(root, "autoTotemDeathText", cfg.autoTotemDeathText);
         cfg.autoKillKeyText = getBoolean(root, "autoKillKeyText", cfg.autoKillKeyText);
         cfg.autoEnemyTotemKeyText = getBoolean(root, "autoEnemyTotemKeyText", cfg.autoEnemyTotemKeyText);
-
-        if (!root.has("textSets") || !root.get("textSets").isJsonObject()) {
-            throw new IllegalArgumentException("缺少 \"textSets\" 对象（文本集）");
-        }
-        for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("textSets").entrySet()) {
-            if (!entry.getValue().isJsonArray()) {
-                throw new IllegalArgumentException("文本集 \"" + entry.getKey() + "\" 必须是字符串数组");
-            }
-            JsonArray array = entry.getValue().getAsJsonArray();
-            List<String> lines = new ArrayList<>();
-            for (JsonElement element : array) {
-                if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
-                    throw new IllegalArgumentException("文本集 \"" + entry.getKey() + "\" 只能包含字符串");
-                }
-                String line = element.getAsString().strip();
-                if (!line.isEmpty()) lines.add(line);
-            }
-            if (lines.isEmpty()) throw new IllegalArgumentException("文本集 \"" + entry.getKey() + "\" 至少需要一条非空文本");
-            cfg.textSets.put(entry.getKey(), lines);
-        }
-        if (cfg.textSets.isEmpty()) throw new IllegalArgumentException("\"textSets\" 至少需要一个文本集");
-
-        Map<String, String> defaults = new LinkedHashMap<>();
-        for (Trigger trigger : Trigger.values()) defaults.put(trigger.key, trigger.defaultTextSet);
-        if (root.has("textSetMapping")) {
-            JsonElement mappingElement = root.get("textSetMapping");
-            if (!mappingElement.isJsonObject()) throw new IllegalArgumentException("\"textSetMapping\" 必须是对象");
-            for (Map.Entry<String, JsonElement> entry : mappingElement.getAsJsonObject().entrySet()) {
-                if (!isKnownTrigger(entry.getKey())) {
-                    throw new IllegalArgumentException("未知触发方式 \"" + entry.getKey() + "\"（可用: key, death, selfTotem, kill, enemyTotem）");
-                }
-                if (!entry.getValue().isJsonPrimitive() || !entry.getValue().getAsJsonPrimitive().isString()) {
-                    throw new IllegalArgumentException("textSetMapping 的 \"" + entry.getKey() + "\" 值必须是文本集名称字符串");
-                }
-                defaults.put(entry.getKey(), entry.getValue().getAsString());
-            }
-        }
-        for (Trigger trigger : Trigger.values()) {
-            String setName = defaults.get(trigger.key);
-            if (setName == null || !cfg.textSets.containsKey(setName)) {
-                throw new IllegalArgumentException("触发方式 \"" + trigger.key + "\" 指向的文本集 \"" + setName + "\" 不存在");
-            }
-        }
-        cfg.textSetMapping = defaults;
         return cfg;
     }
 
@@ -482,7 +575,7 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
     private static String buildConfigJson(ModConfig cfg) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\n");
-        sb.append("  // 起床战争王子豪 v1.2 配置文件（UTF-8）\n");
+        sb.append("  // 起床战争王子豪 v1.2.1 配置文件（UTF-8）\n");
         sb.append("  // 本文件是 JSONC：支持 // 单行注释和 /* ... */ 块注释，也兼容标准 JSON；数组最后一个元素后不要加逗号。\n");
         sb.append("  // 修改后执行 /wangzihao reload 重新加载；也可用 /wangzihao 系列指令热修改并自动保存。\n\n");
         sb.append("  // 普通聊天消息使用的自定义前缀；空字符串表示不加前缀。\n");
@@ -491,27 +584,21 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         sb.append("  \"keyTextPrefix\": ").append(cfg.keyTextPrefix).append(",\n");
         sb.append("  \"deathTextPrefix\": ").append(cfg.deathTextPrefix).append(",\n\n");
         sb.append("  // 触发开关（默认值见行尾）。\n");
-        sb.append("  // autoSendDeathText: 自己死亡时自动发送死亡文本集。\n");
+        sb.append("  // autoSendDeathText: 自己死亡时自动发送死亡文本，默认 true。\n");
         sb.append("  \"autoSendDeathText\": ").append(cfg.autoSendDeathText).append(",\n");
-        sb.append("  // autoTotemDeathText: 自己触发不死图腾后发送死亡文本集，默认 false。\n");
+        sb.append("  // autoTotemDeathText: 自己触发不死图腾后发送死亡文本，默认 false。\n");
         sb.append("  \"autoTotemDeathText\": ").append(cfg.autoTotemDeathText).append(",\n");
-        sb.append("  // autoKillKeyText: 击杀最近攻击过的敌人后发送按键文本集，默认 false。\n");
+        sb.append("  // autoKillKeyText: 击杀最近攻击过的敌人后发送按键文本，默认 false。\n");
         sb.append("  \"autoKillKeyText\": ").append(cfg.autoKillKeyText).append(",\n");
-        sb.append("  // autoEnemyTotemKeyText: 自己攻击导致敌人触发不死图腾后发送按键文本集，默认 false。\n");
+        sb.append("  // autoEnemyTotemKeyText: 自己攻击导致敌方触发不死图腾后发送按键文本，默认 false。\n");
         sb.append("  \"autoEnemyTotemKeyText\": ").append(cfg.autoEnemyTotemKeyText).append(",\n\n");
-        sb.append("  // 触发方式 -> 文本集名称（textSets 中的键）。\n");
+        sb.append("  // 每种触发方式选择一个独立文本文件（.txt 或 .json）；不是把文本写在本文件里。\n");
         sb.append("  // key=按键触发, death=死亡, selfTotem=自身不死图腾, kill=击杀敌人, enemyTotem=敌方不死图腾。\n");
-        sb.append("  // 每个触发方式都可以改成任意已存在的文本集；例如新增 \"killText\": [\"...\"] 后把下面的 \"kill\" 改为 \"killText\"。\n");
-        sb.append("  \"textSetMapping\": {\n");
-        Trigger[] triggers = Trigger.values();
-        for (int i = 0; i < triggers.length; i++) {
-            Trigger trigger = triggers[i];
-            sb.append("    ").append(quoteJson(trigger.key)).append(": ")
-                    .append(quoteJson(cfg.textSetMapping.getOrDefault(trigger.key, trigger.defaultTextSet)));
-            sb.append(i + 1 < triggers.length ? ",\n" : "\n");
-        }
-        sb.append("  },\n\n");
-        sb.append("  // 文本集：字符串数组；每个文本集至少 1 条非空文本，每条解析后不超过 256 字符。\n");
+        sb.append("  // 路径相对于本文件所在目录 config/bedwar-princehao/，可写子目录如 \"sets/kill.json\"。\n");
+        sb.append("  // 同一个文件可被多种触发方式共用；留空字符串 \"\" 表示该触发方式不发送。\n");
+        sb.append("  // .txt 文件：UTF-8，每行一条；空行和 # 开头的行忽略。\n");
+        sb.append("  // .json 文件：UTF-8 JSON/JSONC，可以是字符串数组 [\"...\",\"...\"]，或 {\"messages\":[\"...\"]}。\n");
+        sb.append("  //             至少包含 1 条非空字符串；每条文本解析后不超过 256 字符；触发时随机选一条。\n");
         sb.append("  // 以 / 开头的文本作为命令发送（不加前缀）；普通聊天遵循 keyTextPrefix / deathTextPrefix。\n");
         sb.append("  // 可用变量（{} 和 % 两种写法均由本模组本地替换，未知占位符原样保留）：\n");
         sb.append("  //   {自己的玩家名} / %player:name%          自己的游戏昵称\n");
@@ -526,16 +613,13 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         sb.append("  //   {触发方式}                               key/death/selfTotem/kill/enemyTotem\n");
         sb.append("  //   %player:displayname%                     自己带格式的显示名文本\n");
         sb.append("  // 兼容的是常用 Placeholder API 占位符的本地替换，不含其他服务端插件的自定义变量。\n");
-        sb.append("  \"textSets\": {\n");
-        int setIndex = 0;
-        for (Map.Entry<String, List<String>> entry : cfg.textSets.entrySet()) {
-            sb.append("    ").append(quoteJson(entry.getKey())).append(": [\n");
-            List<String> lines = entry.getValue();
-            for (int i = 0; i < lines.size(); i++) {
-                sb.append("      ").append(quoteJson(lines.get(i))).append(i + 1 < lines.size() ? ",\n" : "\n");
-            }
-            sb.append("    ]");
-            sb.append(++setIndex < cfg.textSets.size() ? ",\n" : "\n");
+        sb.append("  \"textFiles\": {\n");
+        Trigger[] triggers = Trigger.values();
+        for (int i = 0; i < triggers.length; i++) {
+            Trigger trigger = triggers[i];
+            sb.append("    ").append(quoteJson(trigger.key)).append(": ")
+                    .append(quoteJson(cfg.textFiles.getOrDefault(trigger.key, trigger.defaultTextFile)));
+            sb.append(i + 1 < triggers.length ? ",\n" : "\n");
         }
         sb.append("  }\n");
         sb.append("}\n");
@@ -562,19 +646,21 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
     }
 
     private enum Trigger {
-        KEY("key", "key", false),
-        DEATH("death", "death", true),
-        SELF_TOTEM("selfTotem", "death", true),
-        KILL("kill", "key", false),
-        ENEMY_TOTEM("enemyTotem", "key", false);
+        KEY("key", "按键触发文本.txt", "key", false),
+        DEATH("death", "死亡文本.txt", "death", true),
+        SELF_TOTEM("selfTotem", "死亡文本.txt", "death", true),
+        KILL("kill", "按键触发文本.txt", "key", false),
+        ENEMY_TOTEM("enemyTotem", "按键触发文本.txt", "key", false);
 
         private final String key;
-        private final String defaultTextSet;
+        private final String defaultTextFile;
+        private final String legacyDefaultTextSet;
         private final boolean usesDeathPrefix;
 
-        Trigger(String key, String defaultTextSet, boolean usesDeathPrefix) {
+        Trigger(String key, String defaultTextFile, String legacyDefaultTextSet, boolean usesDeathPrefix) {
             this.key = key;
-            this.defaultTextSet = defaultTextSet;
+            this.defaultTextFile = defaultTextFile;
+            this.legacyDefaultTextSet = legacyDefaultTextSet;
             this.usesDeathPrefix = usesDeathPrefix;
         }
     }
@@ -587,11 +673,10 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
         boolean autoTotemDeathText = false;
         boolean autoKillKeyText = false;
         boolean autoEnemyTotemKeyText = false;
-        Map<String, String> textSetMapping = new LinkedHashMap<>();
-        Map<String, List<String>> textSets = new LinkedHashMap<>();
+        Map<String, String> textFiles = new LinkedHashMap<>();
 
-        static ModConfig defaults() {
-            return defaultsFromResources();
+        ModConfig() {
+            for (Trigger trigger : Trigger.values()) textFiles.put(trigger.key, trigger.defaultTextFile);
         }
 
         ModConfig copy() {
@@ -603,10 +688,7 @@ public final class BedwarPrincehaoClient implements ClientModInitializer {
             copy.autoTotemDeathText = autoTotemDeathText;
             copy.autoKillKeyText = autoKillKeyText;
             copy.autoEnemyTotemKeyText = autoEnemyTotemKeyText;
-            copy.textSetMapping = new LinkedHashMap<>(textSetMapping);
-            for (Map.Entry<String, List<String>> entry : textSets.entrySet()) {
-                copy.textSets.put(entry.getKey(), new ArrayList<>(entry.getValue()));
-            }
+            copy.textFiles = new LinkedHashMap<>(textFiles);
             return copy;
         }
     }
